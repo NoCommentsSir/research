@@ -149,10 +149,16 @@ class NormalPredictor(nn.Module):
       super(NormalPredictor, self).__init__()
       self.e1 = EdgeConv(10, 128)
       self.lrl1 = nn.LeakyReLU()
-      self.e2 = EdgeConv(516, 128)
+      self.e2 = EdgeConv(260, 128)
       self.lrl2 = nn.LeakyReLU()
-      self.e3 = EdgeConv(516, 64)
+      self.e3 = EdgeConv(260, 64)
       self.lrl3 = nn.LeakyReLU()
+      self.attention = nn.MultiheadAttention(
+         embed_dim=64,
+         num_heads=4,
+         batch_first=True
+      )
+      self.attention_norm = nn.LayerNorm(64)
       self.e4 = EdgeConv(394, 128)
       self.lrl4 = nn.LeakyReLU()
       self.l1 = nn.Linear(128, 256)
@@ -168,6 +174,33 @@ class NormalPredictor(nn.Module):
       y2 = self.lrl2(x2)
       x3 = self.e3(y2, edges, features)
       y3 = self.lrl3(x3)
+      points_per_graph = (
+        y3.shape[0] // batch_size
+      )
+
+      y3_batch = y3.view(
+        batch_size,
+        points_per_graph,
+        y3.shape[1]
+      )
+
+      attention_output, _ = self.attention(
+        y3_batch,
+        y3_batch,
+        y3_batch,
+        need_weights=False
+      )
+
+      y3_batch = self.attention_norm(
+        y3_batch
+        + attention_output
+      )
+
+      y3 = y3_batch.reshape(
+        -1,
+        y3.shape[1]
+      )
+
       g_mx = torch.zeros(batch_size, y3.shape[1], device=y3.device, dtype=y3.dtype)
       idx = batch[:, None].expand_as(y3)
       g_mx.scatter_reduce_(0, idx, y3, reduce="amax", include_self=False)
@@ -277,16 +310,19 @@ class NormalPredictor(nn.Module):
 if __name__ == '__main__':
 
    device = torch.device(
-      "cuda:2" if torch.cuda.is_available() else "cpu"
+      "cuda:2"
    )
 
-   #print(device)
    model = NormalPredictor().to(device)
-   path = '../data-storage/data/ModelNet10'
-   print(os.path.exists(path))
-   full_train_data = ModelData(path, 'train', 2000, 16)
-   test_data = ModelData(path, 'test', 2000, 16)
 
+
+   path = '../data-storage/data/ABC/10k'
+   print(os.path.exists(path))
+   resolution = 2048
+   train_pattern = f"train/{resolution}/*.obj"
+   test_pattern = f"test/{resolution}/*.obj"
+   full_train_data = ModelData(path, 'train', 2000, 16, 3, train_pattern)
+   test_data = ModelData(path, 'test', 2000, 16, 3, test_pattern)
    val_size = int(0.1 * len(full_train_data))
    train_size = len(full_train_data) - val_size
 
@@ -297,9 +333,9 @@ if __name__ == '__main__':
     )
    
 
-   train_loader = DataLoader(train_data, batch_size=8, shuffle=True, num_workers=12, collate_fn=single_graph_collate)
-   valid_loader = DataLoader(val_data, batch_size=8, shuffle=False, num_workers=12, collate_fn=single_graph_collate)
-   test_loader = DataLoader(test_data, batch_size=8, shuffle=False, num_workers=12, collate_fn=single_graph_collate)
+   train_loader = DataLoader(train_data, batch_size=8, shuffle=True, num_workers=0, collate_fn=single_graph_collate)
+   valid_loader = DataLoader(val_data, batch_size=8, shuffle=False, num_workers=0, collate_fn=single_graph_collate)
+   test_loader = DataLoader(test_data, batch_size=8, shuffle=False, num_workers=0, collate_fn=single_graph_collate)
    
    params = {
       "architecture": "global pooling after each lay",
@@ -310,7 +346,7 @@ if __name__ == '__main__':
       "output_norm": "L2",
       'lr': 3e-4, 
       'eps': 1e-8, 
-      'num_epochs': 15,
+      'num_epochs': 300,
       'betas': (0.9, 0.999),
       'lmb': 0.1
    }
@@ -330,6 +366,11 @@ if __name__ == '__main__':
    with mlflow.start_run(experiment_id=experiment_id):
       mlflow.log_params(params)
       model.fit(optimizer, scheduler, params, train_loader, valid_loader, device)
+      mlflow.pytorch.log_model(
+        model.cpu(),
+        name="model",
+        serialization_format="pickle"
+      )
     
 
    
